@@ -7,6 +7,7 @@ use anyhow::{Ok, Result};
 use minijinja::Environment;
 
 use super::PromptContextMixin;
+use super::kimi_k3::KimiVersion;
 
 mod context;
 mod formatters;
@@ -54,35 +55,54 @@ pub fn deepseek_formatter_for(
     None
 }
 
-/// If the model is Kimi K3, return its native XTML formatter. K3 ships no
-/// Jinja chat template and must preserve special-vs-ordinary segment boundaries
-/// until tokenization.
+/// Select the native XTML formatter for Kimi K3 or K3.1. Both checkpoints
+/// need special and ordinary segments to stay separate until tokenization.
 pub fn kimi_k3_formatter_for(
     model_type_lower: &Option<String>,
     display_name_lower: &str,
     exclude_tools_when_tool_choice_none: bool,
 ) -> Option<PromptFormatter> {
-    if !is_kimi_k3(model_type_lower, display_name_lower) {
-        return None;
-    }
-
+    let version = KimiVersion::detect(model_type_lower.as_deref(), display_name_lower)?;
     tracing::info!(
         model_type = ?model_type_lower,
         display_name = %display_name_lower,
-        "Detected Kimi K3 model, using native Rust XTML formatter",
+        ?version,
+        "Detected Kimi K3 family model, using native Rust XTML formatter",
     );
     Some(PromptFormatter::OAI(Arc::new(
-        super::kimi_k3::KimiK3Formatter::new(exclude_tools_when_tool_choice_none),
+        version.formatter(exclude_tools_when_tool_choice_none),
     )))
 }
 
-fn is_kimi_k3(model_type_lower: &Option<String>, display_name_lower: &str) -> bool {
-    match model_type_lower.as_deref() {
-        Some("kimi_k3") => true,
-        Some(_) => false,
-        None => ["kimi-k3", "kimi_k3", "kimik3"]
+impl KimiVersion {
+    /// Match lowercased identifiers. A configured model type takes precedence
+    /// over a served name, even if the name points to a different checkpoint.
+    pub fn detect(model_type: Option<&str>, name: &str) -> Option<Self> {
+        match model_type {
+            Some("kimi_k3") => Some(Self::K3),
+            Some("kimi_k31") => Some(Self::K31),
+            Some(_) => None,
+            None if [
+                "kimi-k3.1",
+                "kimi_k3.1",
+                "kimik3.1",
+                "kimi-k31",
+                "kimi_k31",
+                "kimik31",
+            ]
             .iter()
-            .any(|needle| display_name_lower.contains(needle)),
+            .any(|needle| name.contains(needle)) =>
+            {
+                Some(Self::K31)
+            }
+            None if ["kimi-k3", "kimi_k3", "kimik3"]
+                .iter()
+                .any(|needle| name.contains(needle)) =>
+            {
+                Some(Self::K3)
+            }
+            None => None,
+        }
     }
 }
 
@@ -329,18 +349,26 @@ fn is_deepseek_v4_name(name_lower: &str) -> bool {
 
 #[cfg(test)]
 mod detection_tests {
-    use super::{is_deepseek_v3_2_non_exp, is_deepseek_v4, is_deepseek_v4_name, is_kimi_k3};
+    use super::{KimiVersion, is_deepseek_v3_2_non_exp, is_deepseek_v4, is_deepseek_v4_name};
 
     #[test]
     fn kimi_k3_detection_prefers_config_model_type() {
-        assert!(is_kimi_k3(&Some("kimi_k3".to_string()), "served-name"));
-        assert!(!is_kimi_k3(
-            &Some("kimi_k2".to_string()),
-            "moonshot-kimi-k3"
-        ));
-        assert!(is_kimi_k3(&None, "moonshot-kimi-k3"));
-        assert!(is_kimi_k3(&None, "kimi_k3-instruct"));
-        assert!(!is_kimi_k3(&None, "kimi-k2.5"));
+        use KimiVersion::{K3, K31};
+        assert_eq!(
+            KimiVersion::detect(Some("kimi_k3"), "served-name"),
+            Some(K3)
+        );
+        assert_eq!(
+            KimiVersion::detect(Some("kimi_k31"), "served-name"),
+            Some(K31)
+        );
+        assert_eq!(
+            KimiVersion::detect(Some("kimi_k2"), "moonshot-kimi-k3"),
+            None
+        );
+        assert_eq!(KimiVersion::detect(None, "moonshot-kimi-k3"), Some(K3));
+        assert_eq!(KimiVersion::detect(None, "kimi_k3-instruct"), Some(K3));
+        assert_eq!(KimiVersion::detect(None, "kimi-k2.5"), None);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Native Kimi K3 XTML prompt rendering.
+//! Native Kimi K3 and K3.1 XTML prompt rendering.
 //!
 //! K3 does not ship a Jinja chat template. Its model-side `encoding_k3.py`
 //! emits a sequence of segments where protocol markers are encoded with
@@ -43,16 +43,37 @@ const END_OF_MSG_TOKEN: &str = "<|end_of_msg|>";
 const MEDIA_PAD: &str = "<|media_pad|>";
 const VALID_THINKING_EFFORTS: &[&str] = &["low", "high", "max"];
 
+/// Native Kimi checkpoint encoding selected from the model identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KimiVersion {
+    K3,
+    K31,
+}
+
+impl KimiVersion {
+    /// Construct a formatter without repeating model detection.
+    pub fn formatter(self, exclude_tools_when_tool_choice_none: bool) -> KimiK3Formatter {
+        KimiK3Formatter {
+            version: self,
+            exclude_tools_when_tool_choice_none,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct KimiK3Formatter {
+    version: KimiVersion,
     exclude_tools_when_tool_choice_none: bool,
 }
 
 impl KimiK3Formatter {
     pub fn new(exclude_tools_when_tool_choice_none: bool) -> Self {
-        Self {
-            exclude_tools_when_tool_choice_none,
-        }
+        KimiVersion::K3.formatter(exclude_tools_when_tool_choice_none)
+    }
+
+    /// K3.1 joins consecutive text parts and preserves tool argument literals.
+    pub fn new_k31(exclude_tools_when_tool_choice_none: bool) -> Self {
+        KimiVersion::K31.formatter(exclude_tools_when_tool_choice_none)
     }
 
     /// Render the conversation into segments, also returning how many trailing
@@ -64,7 +85,12 @@ impl KimiK3Formatter {
         let Value::Array(messages) = messages else {
             anyhow::bail!("Kimi K3 messages must be an array");
         };
-        let messages = normalize_tool_result_messages(messages)?;
+        let mut messages = normalize_tool_result_messages(messages)?;
+        if self.version == KimiVersion::K31 {
+            for message in &mut messages {
+                join_text_runs(message);
+            }
+        }
 
         let tool_choice = req.tool_choice().map(json_value).transpose()?;
         let (tool_choice_kind, named_tool) = resolve_tool_choice(tool_choice.as_ref())?;
@@ -96,14 +122,19 @@ impl KimiK3Formatter {
         let thinking = named_tool.is_none() && thinking_bool_from_args(args).unwrap_or(true);
         let thinking_effort = resolve_thinking_effort(args);
         if thinking && !VALID_THINKING_EFFORTS.contains(&thinking_effort.as_str()) {
+            let name = match self.version {
+                KimiVersion::K3 => "Kimi K3",
+                KimiVersion::K31 => "Kimi K3.1",
+            };
             return Err(PromptRenderError::invalid_request(format!(
-                "Unsupported Kimi K3 thinking_effort={thinking_effort:?}; supported values are low, high, and max"
+                "Unsupported {name} thinking_effort={thinking_effort:?}; supported values are low, high, and max"
             ))
             .into());
         }
 
         let response_format = req.response_format().map(json_value).transpose()?;
         build_chat_segments(
+            self.version,
             &messages,
             tools.as_ref(),
             tool_choice_kind,
@@ -119,6 +150,43 @@ impl KimiK3Formatter {
 impl OAIPromptFormatter for KimiK3Formatter {
     fn supports_add_generation_prompt(&self) -> bool {
         true
+    }
+
+    fn media_message_order(&self, req: &dyn OAIChatLikeRequest) -> Option<Vec<usize>> {
+        use dynamo_protocols::types::ChatCompletionRequestMessage as Message;
+
+        // As in messages_to_json, replay metadata takes precedence over the
+        // typed fast path. Otherwise read just the call IDs and names.
+        let replay = req.template_messages_json_override();
+        let raw;
+        let order = if replay.is_none()
+            && let Some(messages) = req.typed_messages()
+        {
+            if !messages
+                .iter()
+                .any(|message| matches!(message, Message::Tool(_)))
+            {
+                return None;
+            }
+            tool_result_order(messages.iter().map(|message| {
+                match message {
+                    Message::Assistant(assistant) => OrderMessage::Assistant(
+                        assistant
+                            .tool_calls
+                            .iter()
+                            .flatten()
+                            .map(|call| (call.id.as_str(), Some(call.function.name.as_str())))
+                            .collect(),
+                    ),
+                    Message::Tool(tool) => OrderMessage::Tool(Some(tool.tool_call_id.as_str())),
+                    _ => OrderMessage::Other,
+                }
+            }))
+        } else {
+            raw = replay.or_else(|| json_value(req.messages()).ok())?;
+            raw_tool_result_order(raw.as_array()?)?
+        };
+        Some(order.into_iter().map(|(index, _)| index).collect())
     }
 
     fn render(&self, req: &dyn OAIChatLikeRequest) -> Result<String> {
@@ -455,6 +523,25 @@ fn value_as_body_text(value: &Value) -> Result<String> {
     }
 }
 
+/// BPE can merge across adjacent text parts in every role. Each image ends
+/// the current run, even when the message also carries reasoning.
+fn join_text_runs(message: &mut Value) {
+    if let Some(Value::Array(parts)) = message.get_mut("content") {
+        // dedup_by passes the later part first and keeps the earlier one.
+        parts.dedup_by(|later, earlier| {
+            if later["type"] == "text"
+                && earlier["type"] == "text"
+                && let Some(next) = later["text"].as_str()
+                && let Some(Value::String(run)) = earlier.get_mut("text")
+            {
+                run.push_str(next);
+                return true;
+            }
+            false
+        });
+    }
+}
+
 fn render_content_segments(
     segments: &mut Vec<RenderedSegment>,
     content: Option<&Value>,
@@ -584,16 +671,74 @@ fn python_default_json(value: &Value) -> Result<String> {
 
 enum NormalizedArguments {
     Object(Map<String, Value>),
+    Literals(Vec<Argument>),
     JsonBlock(String),
 }
 
-fn normalize_arguments(arguments: Option<&Value>) -> Result<NormalizedArguments> {
+struct Argument {
+    key: String,
+    kind: &'static str,
+    body: String,
+}
+
+/// K3.1 reads one object from the beginning of the string, retaining repeated
+/// keys and the exact JSON of non-string values. A map loses both. Python's
+/// decoder also accepts raw control characters, NaN, Infinity and unpaired
+/// surrogates. If serde_json rejects them, keep the input in a raw JSON block.
+fn k31_arguments(input: &str) -> serde_json::Result<Vec<Argument>> {
+    use serde::de::{Deserializer, Error as _, MapAccess, Visitor};
+    use serde_json::value::RawValue;
+
+    struct Arguments;
+    impl<'de> Visitor<'de> for Arguments {
+        type Value = Vec<Argument>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a tool argument object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut args = Vec::new();
+            while let Some((key, value)) = map.next_entry::<String, &RawValue>()? {
+                let literal = value.get();
+                // RawValue is a complete JSON value without outer whitespace.
+                let (kind, body) = match literal.as_bytes()[0] {
+                    b'"' => (
+                        "string",
+                        serde_json::from_str(literal).map_err(A::Error::custom)?,
+                    ),
+                    b'{' => ("object", literal.to_owned()),
+                    b'[' => ("array", literal.to_owned()),
+                    b't' | b'f' => ("boolean", literal.to_owned()),
+                    b'n' => ("null", literal.to_owned()),
+                    _ => ("number", literal.to_owned()),
+                };
+                args.push(Argument { key, kind, body });
+            }
+            Ok(args)
+        }
+    }
+
+    // The reference ignores any text after the first complete object.
+    serde_json::Deserializer::from_str(input).deserialize_map(Arguments)
+}
+
+fn normalize_arguments(
+    arguments: Option<&Value>,
+    version: KimiVersion,
+) -> Result<NormalizedArguments> {
     let Some(arguments) = arguments else {
         return Ok(NormalizedArguments::Object(Map::new()));
     };
     match arguments {
         Value::Null => Ok(NormalizedArguments::Object(Map::new())),
         Value::Object(arguments) => Ok(NormalizedArguments::Object(arguments.clone())),
+        Value::String(input) if version == KimiVersion::K31 && !input.is_empty() => {
+            Ok(match k31_arguments(input) {
+                Ok(args) => NormalizedArguments::Literals(args),
+                Err(_) => NormalizedArguments::JsonBlock(input.clone()),
+            })
+        }
         Value::String(arguments) if arguments.trim().is_empty() => {
             Ok(NormalizedArguments::Object(Map::new()))
         }
@@ -604,6 +749,19 @@ fn normalize_arguments(arguments: Option<&Value>) -> Result<NormalizedArguments>
         },
         _ => bail!("Kimi K3 tool call arguments must be an object or JSON object string"),
     }
+}
+
+fn render_argument(segments: &mut Vec<RenderedSegment>, argument: Argument) {
+    open_tag(
+        segments,
+        "argument",
+        [
+            ("key".to_string(), argument.key),
+            ("type".to_string(), argument.kind.to_string()),
+        ],
+    );
+    text(segments, argument.body);
+    close_tag(segments, "argument");
 }
 
 /// Renders an assistant message's think channel.
@@ -690,6 +848,7 @@ fn render_assistant_segments(
     segments: &mut Vec<RenderedSegment>,
     message: &Value,
     thinking: bool,
+    version: KimiVersion,
 ) -> Result<()> {
     render_think_channel(segments, message, thinking)?;
 
@@ -720,7 +879,7 @@ fn render_assistant_segments(
             ],
         );
 
-        match normalize_arguments(function.get("arguments"))? {
+        match normalize_arguments(function.get("arguments"), version)? {
             NormalizedArguments::JsonBlock(raw) => {
                 open_tag(
                     segments,
@@ -732,16 +891,19 @@ fn render_assistant_segments(
             }
             NormalizedArguments::Object(arguments) => {
                 for (key, value) in arguments {
-                    open_tag(
+                    render_argument(
                         segments,
-                        "argument",
-                        [
-                            ("key".to_string(), key),
-                            ("type".to_string(), xtml_type(&value).to_string()),
-                        ],
+                        Argument {
+                            key,
+                            kind: xtml_type(&value),
+                            body: xtml_value(&value)?,
+                        },
                     );
-                    text(segments, xtml_value(&value)?);
-                    close_tag(segments, "argument");
+                }
+            }
+            NormalizedArguments::Literals(arguments) => {
+                for argument in arguments {
+                    render_argument(segments, argument);
                 }
             }
         }
@@ -751,84 +913,113 @@ fn render_assistant_segments(
     Ok(())
 }
 
-fn tool_call_index(tool_calls: Option<&Value>) -> HashMap<String, (usize, Option<String>)> {
-    let mut index = HashMap::new();
-    let Some(tool_calls) = tool_calls.and_then(Value::as_array) else {
-        return index;
-    };
-    for (position, tool_call) in tool_calls.iter().enumerate() {
-        let Some(id) = tool_call.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        let function = tool_call.get("function").unwrap_or(tool_call);
-        let name = function
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        index.entry(id.to_string()).or_insert((position + 1, name));
-    }
-    index
+enum OrderMessage<'a> {
+    Assistant(Vec<(&'a str, Option<&'a str>)>),
+    Tool(Option<&'a str>),
+    Other,
 }
 
-fn normalize_tool_result_messages(messages: Vec<Value>) -> Result<Vec<Value>> {
-    let mut output = Vec::with_capacity(messages.len());
+// Rendering and media collection share K3's contiguous-run ordering. If any
+// result is unresolved, preserve the whole run and leave its tool names alone.
+fn tool_result_order<'a>(
+    messages: impl Iterator<Item = OrderMessage<'a>>,
+) -> Vec<(usize, Option<&'a str>)> {
+    let mut output = Vec::with_capacity(messages.size_hint().0);
     let mut current_index = HashMap::new();
-    let mut messages = messages.into_iter().peekable();
-
-    while let Some(message) = messages.peek() {
-        let role = message.get("role").and_then(Value::as_str);
-        if role == Some("assistant") {
-            current_index = tool_call_index(message.get("tool_calls"));
-            output.push(messages.next().expect("peeked message"));
-            continue;
-        }
-        if role != Some("tool") {
-            output.push(messages.next().expect("peeked message"));
-            continue;
-        }
-
-        let mut run: Vec<(Option<usize>, usize, Value, Option<String>)> = Vec::new();
-        let mut unresolved = false;
-        let mut offset = 0;
-        while messages
-            .peek()
-            .is_some_and(|message| message.get("role").and_then(Value::as_str) == Some("tool"))
-        {
-            let tool_message = messages.next().expect("peeked tool message");
-            let call_id = tool_message
-                .get("tool_call_id")
-                .or_else(|| tool_message.get("id"))
-                .and_then(Value::as_str);
-            let matched = call_id.and_then(|id| current_index.get(id));
-            if let Some((tool_position, name)) = matched {
-                run.push((Some(*tool_position), offset, tool_message, name.clone()));
-            } else {
-                unresolved = true;
-                run.push((None, offset, tool_message, None));
+    let mut messages = messages.enumerate().peekable();
+    while let Some((index, message)) = messages.next() {
+        match message {
+            OrderMessage::Assistant(calls) => {
+                current_index.clear();
+                for (position, (id, name)) in calls.into_iter().enumerate() {
+                    current_index.entry(id).or_insert((position, name));
+                }
+                output.push((index, None));
             }
-            offset += 1;
-        }
-
-        if unresolved {
-            output.extend(run.into_iter().map(|(_, _, message, _)| message));
-            continue;
-        }
-        run.sort_by_key(|(tool_position, offset, _, _)| (*tool_position, *offset));
-        for (_, _, mut message, name) in run {
-            if let (Some(name), Some(message)) = (name, message.as_object_mut()) {
-                message.insert("tool".to_string(), Value::String(name.clone()));
-                if message.contains_key("name") {
-                    message.insert("name".to_string(), Value::String(name));
+            OrderMessage::Tool(id) => {
+                let mut run = vec![(index, id)];
+                while let Some((index, OrderMessage::Tool(id))) =
+                    messages.next_if(|(_, message)| matches!(message, OrderMessage::Tool(_)))
+                {
+                    run.push((index, id));
+                }
+                let matched: Option<Vec<_>> = run
+                    .iter()
+                    .map(|&(index, id)| {
+                        id.and_then(|id| current_index.get(id))
+                            .map(|&(position, name)| (position, index, name))
+                    })
+                    .collect();
+                if let Some(mut matched) = matched {
+                    matched.sort_by_key(|&(position, index, _)| (position, index));
+                    output.extend(matched.into_iter().map(|(_, index, name)| (index, name)));
+                } else {
+                    output.extend(run.into_iter().map(|(index, _)| (index, None)));
                 }
             }
-            output.push(message);
+            OrderMessage::Other => output.push((index, None)),
         }
     }
-    Ok(output)
+    output
+}
+
+fn raw_tool_result_order(messages: &[Value]) -> Option<Vec<(usize, Option<&str>)>> {
+    if !messages.iter().any(|message| message["role"] == "tool") {
+        return None;
+    }
+    Some(tool_result_order(messages.iter().map(|message| {
+        match message["role"].as_str() {
+            Some("assistant") => OrderMessage::Assistant(
+                message
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|call| {
+                        let id = call.get("id")?.as_str()?;
+                        let function = call.get("function").unwrap_or(call);
+                        Some((id, function.get("name").and_then(Value::as_str)))
+                    })
+                    .collect(),
+            ),
+            Some("tool") => OrderMessage::Tool(
+                message
+                    .get("tool_call_id")
+                    .or_else(|| message.get("id"))
+                    .and_then(Value::as_str),
+            ),
+            _ => OrderMessage::Other,
+        }
+    })))
+}
+
+fn normalize_tool_result_messages(mut messages: Vec<Value>) -> Result<Vec<Value>> {
+    let Some(order) = raw_tool_result_order(&messages) else {
+        return Ok(messages);
+    };
+    // Keep only the resolved names before moving the messages into place.
+    let order: Vec<_> = order
+        .into_iter()
+        .map(|(index, name)| (index, name.map(str::to_string)))
+        .collect();
+    Ok(order
+        .into_iter()
+        .map(|(index, name)| {
+            let mut message = messages[index].take();
+            if let (Some(name), Some(message)) = (name, message.as_object_mut()) {
+                if message.contains_key("name") {
+                    message.insert("name".to_string(), Value::String(name.clone()));
+                }
+                message.insert("tool".to_string(), Value::String(name));
+            }
+            message
+        })
+        .collect())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn build_chat_segments(
+    version: KimiVersion,
     messages: &[Value],
     tools: Option<&Value>,
     tool_choice: Option<&str>,
@@ -944,7 +1135,7 @@ fn build_chat_segments(
                 previous_tool_calls = message.get("tool_calls");
                 tool_index = 0;
                 open_tag(&mut segments, "message", assistant_message_attrs(message));
-                render_assistant_segments(&mut segments, message, thinking)?;
+                render_assistant_segments(&mut segments, message, thinking, version)?;
                 close_tag(&mut segments, "message");
                 end_of_msg(&mut segments);
             }
@@ -1078,6 +1269,7 @@ mod tests {
 
     struct Request {
         messages: Value,
+        replay: Option<Value>,
         tools: Option<Value>,
         tool_choice: Option<Value>,
         response_format: Option<Value>,
@@ -1089,6 +1281,7 @@ mod tests {
         fn new(messages: Value) -> Self {
             Self {
                 messages,
+                replay: None,
                 tools: None,
                 tool_choice: None,
                 response_format: None,
@@ -1105,6 +1298,10 @@ mod tests {
 
         fn messages(&self) -> MiniValue {
             MiniValue::from_serialize(&self.messages)
+        }
+
+        fn template_messages_json_override(&self) -> Option<Value> {
+            self.replay.clone()
         }
 
         fn tools(&self) -> Option<MiniValue> {
@@ -1131,6 +1328,385 @@ mod tests {
     /// Default formatter: no worker declaration, so the checkpoint token.
     fn fmt() -> KimiK3Formatter {
         KimiK3Formatter::new(true)
+    }
+
+    #[test]
+    fn factory_selects_model_specific_error_name() {
+        for (model_type, name, model_name) in [
+            (Some("kimi_k31"), "served-name", "Kimi K3.1"),
+            (Some("kimi_k31"), "moonshot/kimi-k3", "Kimi K3.1"),
+            (Some("kimi_k3"), "moonshot/kimi-k3.1", "Kimi K3"),
+            (None, "moonshot/kimi-k3", "Kimi K3"),
+            (None, "moonshot/kimi-k3.1", "Kimi K3.1"),
+            (None, "kimi_k3.1-instruct", "Kimi K3.1"),
+            (None, "kimik3.1", "Kimi K3.1"),
+            (None, "kimi-k31", "Kimi K3.1"),
+            (None, "kimi_k31", "Kimi K3.1"),
+            (None, "kimik31", "Kimi K3.1"),
+        ] {
+            let crate::PromptFormatter::OAI(formatter) =
+                crate::kimi_k3_formatter_for(&model_type.map(str::to_owned), name, true)
+                    .unwrap_or_else(|| panic!("no formatter for {model_type:?} / {name}"));
+            let mut request = Request::new(json!([{"role": "user", "content": "Hello"}]));
+            request
+                .args
+                .insert("thinking_effort".to_string(), json!("medium"));
+            let error = formatter.render(&request).unwrap_err();
+            let message = invalid_request_message(&error);
+            assert!(
+                message.starts_with(&format!("Unsupported {model_name} thinking_effort=")),
+                "model_type={model_type:?}, name={name}, message={message}"
+            );
+        }
+    }
+
+    fn k31() -> std::sync::Arc<dyn OAIPromptFormatter> {
+        let crate::PromptFormatter::OAI(formatter) =
+            crate::kimi_k3_formatter_for(&Some("kimi_k31".into()), "alias", true).unwrap();
+        formatter
+    }
+
+    #[test]
+    fn k31_keeps_the_k3_thinking_effort_rules() {
+        let mut request = Request::new(json!([{"role":"user","content":"Hello"}]));
+        for key in ["thinking_effort", "reasoning_effort"] {
+            for effort in ["low", "high", "max"] {
+                request.args = HashMap::from([(key.into(), json!(effort))]);
+                let prompt = KimiK3Formatter::new_k31(true)
+                    .render_prompt(&request)
+                    .unwrap();
+                assert_eq!(prompt, fmt().render_prompt(&request).unwrap());
+                assert!(
+                    prompt
+                        .as_str()
+                        .contains(&format!("thinking_effort={effort}"))
+                );
+            }
+        }
+    }
+
+    fn calls() -> Value {
+        json!({"role":"assistant", "tool_calls":[
+            {"id":"a","type":"function","function":{"name":"first","arguments":"{\"n\":2}"}},
+            {"id":"b","type":"function","function":{"name":"second","arguments":"{}"}}
+        ]})
+    }
+
+    /// Generated with Kimi-K3.1-Pro's encoding_k3.py (SHA-256
+    /// 7d23cc04f07d421ff97995d7deada6ef6f0fa7a3ce1dbbd7277b3643094dee40).
+    /// build_chat_segments receives one media pad per image and the tokenizer's
+    /// default thinking effort, max. The common prefix and suffix are literal.
+    #[test]
+    fn k31_matches_the_reference_prompts() {
+        let prefix = concat!(
+            "<|open|>message role=\"system\" type=\"thinking-effort\"<|sep|>",
+            "`thinking_effort` guides on how much to think in your thinking channel ",
+            "(not including the response channel), supported values include `low`, ",
+            "`medium`, `high`, and `max`.\nNow the system is invoked with `thinking_effort=max`.",
+            "<|close|>message<|sep|><|end_of_msg|>"
+        );
+        let suffix = "<|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>";
+        let call_text = concat!(
+            "<|open|>message role=\"assistant\"<|sep|>",
+            "<|open|>think<|sep|><|close|>think<|sep|>",
+            "<|open|>response<|sep|><|close|>response<|sep|>",
+            "<|open|>tools<|sep|><|open|>call tool=\"first\" index=\"1\"<|sep|>",
+            "<|open|>argument key=\"n\" type=\"number\"<|sep|>2<|close|>argument<|sep|>",
+            "<|close|>call<|sep|><|open|>call tool=\"second\" index=\"2\"<|sep|>",
+            "<|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|>"
+        );
+        let results = concat!(
+            "<|open|>message role=\"tool\" tool=\"first\" index=\"1\"<|sep|>",
+            "A<|media_pad|><|close|>message<|sep|><|end_of_msg|>",
+            "<|open|>message role=\"tool\" tool=\"second\" index=\"2\"<|sep|>",
+            "B<|media_pad|><|close|>message<|sep|><|end_of_msg|>"
+        );
+        let system = concat!(
+            "<|open|>message role=\"system\" type=\"tool-declare\"<|sep|>",
+            "## New Tools Available\nThe system dynamically extends the toolset via lazy-loading.\n",
+            "You have access to all existing and extended tools.\n",
+            "Here are the specs for the extended tools.\n\n```json\n",
+            "[{\"function\":{\"name\":\"find\"},\"type\":\"function\"}]\n```",
+            "<|close|>message<|sep|><|end_of_msg|>",
+            "<|open|>message role=\"user\"<|sep|>Go<|close|>message<|sep|><|end_of_msg|>"
+        );
+        let user = |body: &str| {
+            format!(
+                "<|open|>message role=\"user\"<|sep|>{body}<|close|>message<|sep|><|end_of_msg|>"
+            )
+        };
+        let a = json!({"type":"image_url","uuid":"a"});
+        let b = json!({"type":"image_url","uuid":"b"});
+        let formatter = k31();
+        for (messages, body) in [
+            (json!([{"role":"user","content":"Hello"}]), user("Hello")),
+            (
+                json!([{"role":"user","content":[a]}]),
+                user("<|media_pad|>"),
+            ),
+            (
+                json!([{"role":"user","content":[a,{"type":"text","text":"com"},
+                {"type":"text","text":"pare"},b]}]),
+                user("<|media_pad|>compare<|media_pad|>"),
+            ),
+            (json!([calls()]), call_text.to_string()),
+            (
+                json!([calls(),
+                    {"role":"tool","tool_call_id":"b","content":[{"type":"text","text":"B"},b]},
+                    {"role":"tool","tool_call_id":"a","content":[{"type":"text","text":"A"},a]}
+                ]),
+                format!("{call_text}{results}"),
+            ),
+            (
+                json!([
+                    {"role":"system","tools":[{"type":"function","function":{"name":"find"}}]},
+                    {"role":"user","content":"Go"}
+                ]),
+                system.to_string(),
+            ),
+        ] {
+            let expected = format!("{prefix}{body}{suffix}");
+            let chat = typed(json!({"model":"kimi-k3.1","messages":messages}));
+            let raw = Request::new(messages);
+            for request in [&chat as &dyn OAIChatLikeRequest, &raw] {
+                assert_eq!(formatter.render(request).unwrap(), expected);
+                assert_eq!(fmt().render(request).unwrap(), expected);
+            }
+        }
+    }
+
+    fn has_segments(prompt: &RenderedPrompt, expected: &[(&str, bool)]) -> bool {
+        prompt
+            .segments()
+            .unwrap()
+            .windows(expected.len())
+            .any(|window| {
+                window
+                    .iter()
+                    .map(|s| (s.text.as_str(), s.allow_special))
+                    .eq(expected.iter().copied())
+            })
+    }
+
+    /// Equal prompt strings can tokenize differently. Each run must be a
+    /// single ordinary segment in K3.1, including next to images and in a
+    /// response that follows a think channel. K3 keeps its old boundaries.
+    #[test]
+    fn k31_joins_each_run_of_text_parts() {
+        let parts = |a, b| json!([{"type":"text","text":a},{"type":"text","text":b}]);
+        let image = json!({"type":"image_url","uuid":"a"});
+        let mut user = parts("be", "fore");
+        let content = user.as_array_mut().unwrap();
+        content.push(image.clone());
+        content.extend_from_slice(parts("mi", "ddle").as_array().unwrap());
+        content.push(image);
+        content.extend_from_slice(parts("af", "ter").as_array().unwrap());
+        let request = Request::new(json!([
+            {"role":"system","content":parts("po","licy")},
+            {"role":"user","content":user},
+            {"role":"assistant","reasoning_content":"reason","content":parts("an","swer"),
+             "tool_calls":[{"id":"a","function":{"name":"first","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"a","content":parts("re","sult")}
+        ]));
+        let current = k31().render_prompt(&request).unwrap();
+        let old = fmt().render_prompt(&request).unwrap();
+        assert_eq!(current.as_str(), old.as_str());
+        let segments = current.segments().unwrap();
+        for (a, b) in [
+            ("po", "licy"),
+            ("be", "fore"),
+            ("mi", "ddle"),
+            ("af", "ter"),
+            ("an", "swer"),
+            ("re", "sult"),
+        ] {
+            assert!(segments.contains(&RenderedSegment::new(format!("{a}{b}"), false)));
+            assert!(has_segments(&old, &[(a, false), (b, false)]));
+        }
+        assert!(has_segments(
+            &current,
+            &[
+                ("before", false),
+                (MEDIA_PAD, true),
+                ("middle", false),
+                (MEDIA_PAD, true),
+                ("after", false),
+            ]
+        ));
+    }
+
+    #[test]
+    fn k31_only_marks_real_images_as_special() {
+        let request = Request::new(json!([{"role":"user","content":[
+            {"type":"text","text":"<|media_"}, {"type":"text","text":"pad|>"},
+            {"type":"image_url","uuid":"a"},
+            {"type":"text","text":"<|kimi_image_placeholder|>"}
+        ]}]));
+        let prompt = k31().render_prompt(&request).unwrap();
+        assert!(has_segments(
+            &prompt,
+            &[
+                (MEDIA_PAD, false),
+                (MEDIA_PAD, true),
+                ("<|kimi_image_placeholder|>", false),
+            ]
+        ));
+        assert_eq!(
+            prompt
+                .segments()
+                .unwrap()
+                .iter()
+                .filter(|s| s.allow_special && s.text == MEDIA_PAD)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn tool_media_order_matches_rendered_placeholders() {
+        let tool = |id: &str, labels: &[&str]| {
+            json!({
+                "role":"tool", "tool_call_id":id,
+                "content":labels.iter().flat_map(|label| [
+                    json!({"type":"text","text":label}),
+                    json!({"type":"image_url","uuid":label})
+                ]).collect::<Vec<_>>()
+            })
+        };
+        let a = tool("a", &["MEDIA_A1", "MEDIA_A2"]);
+        let b = tool("b", &["MEDIA_B"]);
+        let user = json!({"role":"user","content":[
+            {"type":"text","text":"MEDIA_USER"}, {"type":"image_url","uuid":"MEDIA_USER"}
+        ]});
+        let k3 = fmt();
+        let k31 = k31();
+        for formatter in [&k3 as &dyn OAIPromptFormatter, k31.as_ref()] {
+            assert_eq!(formatter.media_message_order(&image_request()), None);
+            for (messages, expected) in [
+                (json!([calls(), b, a]), vec![0, 2, 1]),
+                (json!([calls(), b, user, a]), vec![0, 1, 2, 3]),
+                (
+                    json!([calls(), b, tool("unknown", &["MEDIA_UNKNOWN"])]),
+                    vec![0, 1, 2],
+                ),
+            ] {
+                let chat = typed(json!({"model":"kimi-k3","messages":messages}));
+                let raw = Request::new(messages.clone());
+                let mut replay = Request::new(json!([]));
+                replay.replay = Some(messages.clone());
+                for request in [&chat as &dyn OAIChatLikeRequest, &raw, &replay] {
+                    let order = formatter.media_message_order(request).unwrap();
+                    assert_eq!(order, expected);
+                    let labels: Vec<_> = order
+                        .iter()
+                        .flat_map(|&index| {
+                            messages[index]["content"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|part| part["uuid"].as_str())
+                        })
+                        .collect();
+                    let prompt = formatter.render_prompt(request).unwrap();
+                    let rendered: Vec<_> = prompt
+                        .segments()
+                        .unwrap()
+                        .windows(2)
+                        .filter(|pair| pair[1].allow_special && pair[1].text == MEDIA_PAD)
+                        .map(|pair| pair[0].text.as_str())
+                        .collect();
+                    assert_eq!(rendered, labels);
+                }
+            }
+        }
+    }
+
+    /// Continuing a tool result that moved earlier in the prompt would
+    /// truncate the results behind it.
+    #[test]
+    fn cannot_continue_a_moved_tool_result() {
+        use crate::request_rules::{ChatPromptOptions, render_chat_prompt};
+        let request = typed(json!({"model":"kimi-k3","messages":[calls(),
+            {"role":"tool","tool_call_id":"b","content":"second"},
+            {"role":"tool","tool_call_id":"a","content":"first"}
+        ]}));
+        let options = ChatPromptOptions {
+            continue_final_message: true,
+            ..Default::default()
+        };
+        let check = |formatter: &dyn OAIPromptFormatter| {
+            let error = render_chat_prompt(formatter, &request, options, || None).unwrap_err();
+            assert!(error.to_string().contains("moves it before other messages"));
+        };
+        check(&fmt());
+        check(k31().as_ref());
+    }
+
+    fn tool_arguments(arguments: &str) -> Request {
+        Request::new(json!([{"role":"assistant","tool_calls":[{
+            "id":"x","type":"function","function":{"name":"lookup","arguments":arguments}
+        }]}]))
+    }
+
+    /// The reference reads the first object in a string one entry at a
+    /// time. A JSON map would drop the first x and reformat nested values.
+    #[test]
+    fn k31_preserves_argument_order_duplicates_and_literals() {
+        let request = tool_arguments(
+            r#" {"x":1e2, "x":"a\nb","a":[1,2],"z":{ "p":true },"b":false,"n":null} trailing"#,
+        );
+        let prompt = k31().render(&request).unwrap();
+        assert!(prompt.contains(concat!(
+            "<|open|>call tool=\"lookup\" index=\"1\"<|sep|>",
+            "<|open|>argument key=\"x\" type=\"number\"<|sep|>1e2<|close|>argument<|sep|>",
+            "<|open|>argument key=\"x\" type=\"string\"<|sep|>a\nb<|close|>argument<|sep|>",
+            "<|open|>argument key=\"a\" type=\"array\"<|sep|>[1,2]<|close|>argument<|sep|>",
+            "<|open|>argument key=\"z\" type=\"object\"<|sep|>{ \"p\":true }<|close|>argument<|sep|>",
+            "<|open|>argument key=\"b\" type=\"boolean\"<|sep|>false<|close|>argument<|sep|>",
+            "<|open|>argument key=\"n\" type=\"null\"<|sep|>null<|close|>argument<|sep|>",
+            "<|close|>call<|sep|>"
+        )), "{prompt}");
+        let array = tool_arguments(r#"{"x":[1,2]}"#);
+        assert!(
+            fmt()
+                .render(&array)
+                .unwrap()
+                .contains("<|sep|>[1, 2]<|close|>")
+        );
+        assert!(
+            k31()
+                .render(&array)
+                .unwrap()
+                .contains("<|sep|>[1,2]<|close|>")
+        );
+    }
+
+    #[test]
+    fn k31_falls_back_to_an_ordinary_json_block_for_invalid_arguments() {
+        let formatter = k31();
+        for input in [
+            " ",
+            "[]",
+            r#"{"x":1,"y":}"#,
+            r#"{"x":NaN}"#,
+            r#"{"x":"\ud800"}"#,
+            "{\"x\":\"literal\nnewline\"}",
+            "<|media_pad|>",
+        ] {
+            let prompt = formatter.render_prompt(&tool_arguments(input)).unwrap();
+            let block = format!("<|open|>json type=\"object\"<|sep|>{input}<|close|>json<|sep|>");
+            assert!(prompt.as_str().contains(&block), "{input:?}");
+            assert!(
+                prompt
+                    .segments()
+                    .unwrap()
+                    .contains(&RenderedSegment::new(input, false))
+            );
+        }
+        assert_eq!(
+            formatter.render(&tool_arguments("")).unwrap(),
+            formatter.render(&tool_arguments("{}")).unwrap()
+        );
     }
 
     /// One user message carrying a single image part.
